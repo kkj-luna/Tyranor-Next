@@ -473,7 +473,14 @@ MAGES. 与 Minori 的新宿主在启动游戏前先建立存档目录，再把�
 - Ethornell 游戏目录内 user-root 的 ZIP 导入/导出另受 native 原子写上限约束：单个文件不得超过 **64 MiB**；超限返回类型化 `SAVE_FILE_TOO_LARGE`，导入不替换旧存档，导出不先截断目标。ZIP 总量 **1 GiB** 预算不等于该 native 单次写上限。
 - SoftPAL 的 App 存档管理固定指向 `<游戏根>/save/`（上游写入 `saveNNN.dat`、`continue.dat` 与 `sena_rs/*`），提供导出、导入与删除；旧档按上游读取范围只读兼容 `*.sav`、`data/`、`存档/`、`补丁/存档/` 与 `patch/save/`，不迁移、不改写到这些位置。**不接管独立存档**，游戏根不可写时返回类型化启动失败。若 `save` 路径被文件占用，App 存档管理标记为不可用。WebDAV 同步沿用统一存档接口与 `:sena` 的通用宿主忙碌探测。
 
-### 存档同步（WebDAV）
+### 存档同步（WebDAV / GitHub）
+
+云存档支持 WebDAV 与 GitHub 私有仓库两个后端，由设置页「同步服务」切换；默认 WebDAV。GitHub 仍需总开关、同步模式、保留上限与同步提示等相同约束。GitHub 后端复用统一 ZIP、内容哈希、版本命名与恢复链，不维护第二套格式；远端根目录统一为大小写敏感的 `TYN-saves/`，并兼容读取旧 `TYN-saves/v1/<完整游戏键>/`。
+
+- **GitHub 配置与建仓**：用户在 GitHub 设置中填写个人访问令牌和仓库名称（默认 `tyranor-save-sync`，默认分支 `main`）。确认令牌后自动验证身份、识别 GitHub 登录名并准备仓库：不存在则创建私有仓库，存在则要求为当前账号拥有且可推送的私有仓库；非私有仓库返回 `GITHUB_REPO_NOT_PRIVATE`，无权限返回 `AUTHENTICATION`。测试连接、拉取或上传前都会确保私有仓库和分支就绪。令牌只保存在本机加密配置中，不进入日志、错误提示或仓库。
+- **GitHub 传输与边界**：使用 GitHub Contents API 读取目录、下载与提交单个不可变 ZIP；GitHub 单存档上限为 **100 MiB**，超过返回 `FILE_TOO_LARGE`。目录列表按原始返回条目数判断是否切换 Git Trees 完整枚举；截断的树返回 `INVALID_RESPONSE`。提交上传冲突时先校验同路径对象，哈希一致则不重复写入，否则按强摘要条件修复；删除、恢复新旧版本链与云端保留裁剪仍由 `SaveSyncService` 统一执行。GitHub 每次上传和删除都会产生 Git 提交，云端版本裁剪只移除当前分支文件，历史提交中的 ZIP 可能保留在仓库历史中。
+- **同步目标身份**：GitHub 检查点身份使用已验证的 `githubLogin`、仓库名与分支，不使用令牌本身的哈希；同一账号更换令牌不改变同步检查点，不同账号即使仓库同名也保持隔离。WebDAV 继续使用服务器地址与用户名。GitHub 不读取未验证的远端仓库内容。
+
 
 来源：`core/game/save/sync/`、`ui/save/WebDavSettingsActivity.kt`、`ui/save/SaveVersionsPanel.kt`，以及位于 `ui/common/` 的 `SaveSyncFeedback.kt` / `SaveSyncMessages.kt`（一次性结果观察与错误文案映射）。服务器配置在 WebDAV 设置页（工具页直达，设置主清单不加项），使用与应用设置一致的 `MiuixCard` + `OverlayDropdownPreference`。**总开关** `WebDavConfig.enabled` 默认 false，作为独立 prefs 布尔值持久化、不与加密凭据捆绑，关闭不会重置服务器或凭据；有效状态 = enabled 且已配置。关闭时依赖设置全部不可用，每游戏 `SaveVersionsPanel` 的版本选择、切换、同步与身份配置隐藏，但保留未完成切换恢复入口，后台任务取消、入口守卫拦截，手动与自动都不发起网络请求。存档管理页只提供紧凑版本选择器 + 切换按钮、「WebDAV 同步」（固定双向）与「云端游戏标识」，没有方向下拉或 WebDAV 设置跳转；每个 DAV exchange（包括传输内部发起的嵌套请求）在发出前重新执行本事务准入，复核总开关、持久 generation、独立 `config_revision`、session/current 条件及已固定的关键 revision 与目录归属。准入后网络 I/O 不持有本地版本/目录锁，已发出的单次请求可自然完成，后续与嵌套请求再次准入。
 

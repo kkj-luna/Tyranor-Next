@@ -203,4 +203,85 @@ class SaveSyncModelsTest {
 
         assertEquals(SaveSyncError.INVALID_CONFIG, failure.code)
     }
+
+    @Test fun githubConfigValidationRedactsCredentialsAndMatchesTokenRotation() {
+        val config = WebDavConfig(
+            backend = SaveSyncBackend.GITHUB,
+            githubToken = "ghp_secret_value",
+            githubRepoName = "my-save-repo",
+            githubBranch = "feature/saves",
+            githubLogin = "tester",
+        )
+        val validated = WebDavSettingsStore.validated(config)
+        assertEquals(SaveSyncBackend.GITHUB, validated.backend)
+        assertEquals("my-save-repo", validated.githubRepoName)
+        assertEquals("feature/saves", validated.githubBranch)
+        assertEquals("tester", validated.githubLogin)
+        assertFalse(validated.toString().contains("ghp_secret_value"))
+
+        val rotated = validated.copy(githubToken = "ghp_other_token")
+        assertEquals(validated.providerIdentity, rotated.providerIdentity)
+        assertFalse(validated.copy(githubLogin = "").providerIdentity == validated.providerIdentity)
+        assertFalse(validated.copy(githubBranch = "main").providerIdentity == validated.providerIdentity)
+
+        assertEquals("tyranor-save-sync", WebDavConfig.DEFAULT_GITHUB_REPO)
+        assertEquals("main", WebDavConfig.DEFAULT_GITHUB_BRANCH)
+        assertTrue(WebDavConfig(backend = SaveSyncBackend.GITHUB, githubToken = "t").configured)
+        assertFalse(WebDavConfig(backend = SaveSyncBackend.GITHUB, githubToken = " ").configured)
+        assertFalse(WebDavConfig(backend = SaveSyncBackend.WEBDAV).configured)
+
+        listOf("bad name", "a/b", ".", "..").forEach { invalid ->
+            val failure = assertThrows(SaveSyncException::class.java) {
+                WebDavSettingsStore.validated(config.copy(githubRepoName = invalid))
+            }
+            assertEquals(SaveSyncError.INVALID_CONFIG, failure.code)
+        }
+        listOf("bad token", "line\nbreak").forEach { invalid ->
+            val failure = assertThrows(SaveSyncException::class.java) {
+                WebDavSettingsStore.validated(config.copy(githubToken = invalid))
+            }
+            assertEquals(SaveSyncError.INVALID_CONFIG, failure.code)
+        }
+        listOf("../main", "a..b", "main.lock", "bad~branch").forEach { invalid ->
+            val failure = assertThrows(SaveSyncException::class.java) {
+                WebDavSettingsStore.validated(config.copy(githubBranch = invalid))
+            }
+            assertEquals(SaveSyncError.INVALID_CONFIG, failure.code)
+        }
+    }
+
+    @Test fun storedPayloadParsesLegacyWebDavAndGitHubConfigs() {
+        val legacy = org.json.JSONObject()
+            .put("url", "https://dav.example/saves")
+            .put("username", "u")
+            .put("password", "p")
+            .put("mode", SaveSyncMode.MANUAL.name)
+            .put("limit", 10)
+        val webDav = WebDavSettingsStore.parseStoredConfigForTest(legacy, enabled = true, revision = 7L)
+        assertEquals(SaveSyncBackend.WEBDAV, webDav.backend)
+        assertEquals(7L, webDav.revision)
+        assertTrue(webDav.enabled)
+
+        val github = org.json.JSONObject()
+            .put("url", "")
+            .put("username", "")
+            .put("password", "")
+            .put("mode", SaveSyncMode.BIDIRECTIONAL.name)
+            .put("limit", 20)
+            .put("backend", SaveSyncBackend.GITHUB.name)
+            .put("githubToken", "ghp_payload_token")
+            .put("githubRepoName", "repo-name")
+            .put("githubBranch", "dev")
+            .put("githubLogin", "tester")
+        val restored = WebDavSettingsStore.parseStoredConfigForTest(github, enabled = false, revision = 8L)
+        assertEquals(SaveSyncBackend.GITHUB, restored.backend)
+        assertEquals("ghp_payload_token", restored.githubToken)
+        assertEquals("repo-name", restored.githubRepoName)
+        assertEquals("dev", restored.githubBranch)
+        assertEquals("tester", restored.githubLogin)
+        assertEquals(20, restored.remoteLimit)
+        assertEquals(8L, restored.revision)
+        assertFalse(restored.enabled)
+    }
+
 }

@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tyranor.next.R
 import com.tyranor.next.core.game.save.GameSaveException
+import com.tyranor.next.core.game.save.sync.SaveSyncBackend
 import com.tyranor.next.core.game.save.sync.SaveSyncDirection
 import com.tyranor.next.core.game.save.sync.SaveSyncError
 import com.tyranor.next.core.game.save.sync.SaveSyncException
@@ -49,9 +50,9 @@ import com.tyranor.next.core.game.save.sync.SaveSyncMode
 import com.tyranor.next.core.game.save.sync.SaveSyncRetention
 import com.tyranor.next.core.game.save.sync.SaveSyncService
 import com.tyranor.next.core.game.save.sync.SaveSyncRuntime
-import com.tyranor.next.core.game.save.sync.WebDavClient
 import com.tyranor.next.core.game.save.sync.WebDavConfig
 import com.tyranor.next.core.game.save.sync.WebDavSettingsStore
+import com.tyranor.next.core.game.save.sync.testSaveSyncConnection
 import com.tyranor.next.theme.TopBarContentColor
 import com.tyranor.next.theme.MiuixSettingsTheme
 import com.tyranor.next.theme.glassBorder
@@ -108,8 +109,12 @@ class WebDavSettingsActivity : AppScreenActivity() {
     }
 }
 
-/** 一次 WebDAV 操作的结果：提示文案与提示类型；类型为失败时按失败处理（驱动失败抖动，而不是成功落点）。 */
-private class WebDavOperationResult(val message: String, val kind: AppNotice.Kind) {
+/** 一次同步设置操作的结果：提示文案、类型与可选的新配置（如 GitHub 测试连接解析出的账号）。 */
+private class WebDavOperationResult(
+    val message: String,
+    val kind: AppNotice.Kind,
+    val resolvedConfig: WebDavConfig? = null,
+) {
     val succeeded: Boolean get() = kind != AppNotice.Kind.Failure
 }
 
@@ -132,6 +137,13 @@ private enum class WebDavTextField(
         KeyboardType.Password,
         ContentType.Password,
     ),
+    GITHUB_TOKEN(
+        R.string.github_token,
+        R.drawable.ic_save_key,
+        KeyboardType.Password,
+        ContentType.Password,
+    ),
+    GITHUB_REPO(R.string.github_repo_name, R.drawable.ic_sheet_rename, KeyboardType.Text),
 }
 
 /**
@@ -168,6 +180,8 @@ private fun WebDavSettingsScreen() {
     val notSetMessage = stringResource(R.string.webdav_not_set)
     val passwordSetMessage = stringResource(R.string.webdav_password_set)
     val connectionOkMessage = stringResource(R.string.webdav_connection_ok)
+    val githubConnectionOkMessage = stringResource(R.string.github_connection_ok)
+    val githubLoginUnknown = stringResource(R.string.github_login_unknown)
     // 恢复入口只在「本机读不出已存载荷」时出现，且与其余配置一样受总开关与在途任务约束
     val canResetConfig = loadError != null && loaded && enabled && config.enabled &&
         !busy && masterTarget == null
@@ -196,10 +210,10 @@ private fun WebDavSettingsScreen() {
             try {
                 val stillEnabled = withContext(Dispatchers.IO) {
                     WebDavSettingsStore.reset(context)
-                    WebDavSettingsStore.isEnabled(context)
+                    WebDavSettingsStore.load(context)
                 }
                 // 载荷已清除：回到「未设置」的空配置，总开关与已保留的历史不受影响
-                config = WebDavConfig(enabled = stillEnabled)
+                config = stillEnabled
                 loadError = null
                 configError = null
             } catch (cancelled: CancellationException) {
@@ -223,16 +237,23 @@ private fun WebDavSettingsScreen() {
     fun persistConfig(candidate: WebDavConfig, onSuccess: () -> Unit = {}) {
         if (!canInteract()) return
         val value = candidate.copy(enabled = config.enabled)
+        val expectedRevision = config.revision
         configError = null
         busy = true
         scope.launch {
+            var succeeded = false
             try {
-                withContext(Dispatchers.IO) {
-                    WebDavSettingsStore.save(context, value)
+                val saved = withContext(Dispatchers.IO) {
+                    WebDavSettingsStore.saveIfCurrent(context, value, expectedRevision)
                 }
-                config = value.copy(enabled = config.enabled)
+                if (!saved) {
+                    config = withContext(Dispatchers.IO) { WebDavSettingsStore.load(context) }
+                    configError = failureMessage(SaveSyncException(SaveSyncError.LOCAL_STATE_CHANGED))
+                    return@launch
+                }
+                config = value.copy(enabled = config.enabled, revision = expectedRevision + 1L)
                 configError = null
-                if (config.enabled && WebDavSettingsStore.isEnabled(context)) onSuccess()
+                succeeded = config.enabled && WebDavSettingsStore.isEnabled(context)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -241,6 +262,7 @@ private fun WebDavSettingsScreen() {
                 }
             } finally {
                 busy = false
+                if (succeeded) onSuccess()
             }
         }
     }
@@ -269,6 +291,24 @@ private fun WebDavSettingsScreen() {
                 if (!config.enabled || !WebDavSettingsStore.isEnabled(context)) return@launch
                 // 同步报告里的失败不会抛异常：提示类型与成败都按结果本身决定，不能只凭「没抛异常」判成功
                 outcome = result.succeeded
+                result.resolvedConfig?.let { resolved ->
+                    try {
+                        val updated = withContext(Dispatchers.IO) {
+                            if (!WebDavSettingsStore.isEnabled(context)) false
+                            else WebDavSettingsStore.saveIfCurrent(context, resolved, value.revision)
+                        }
+                        if (!updated && config.enabled && WebDavSettingsStore.isEnabled(context)) {
+                            config = withContext(Dispatchers.IO) { WebDavSettingsStore.load(context) }
+                            configError = failureMessage(SaveSyncException(SaveSyncError.LOCAL_STATE_CHANGED))
+                        } else if (updated && config.enabled && WebDavSettingsStore.isEnabled(context)) {
+                            config = resolved.copy(enabled = config.enabled, revision = value.revision + 1L)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        configError = failureMessage(failure)
+                    }
+                }
                 if (!syncOperation || shouldShowSaveSyncFeedback(context)) showToast(result.message, result.kind)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -295,6 +335,8 @@ private fun WebDavSettingsScreen() {
             WebDavTextField.URL -> config.serverUrl
             WebDavTextField.USERNAME -> config.username
             WebDavTextField.PASSWORD -> config.password
+            WebDavTextField.GITHUB_TOKEN -> config.githubToken
+            WebDavTextField.GITHUB_REPO -> config.githubRepoName
         }
         editing = field
     }
@@ -303,14 +345,40 @@ private fun WebDavSettingsScreen() {
         if (!canInteract()) return
         val candidate = when (field) {
             WebDavTextField.URL -> config.copy(serverUrl = editText.trim())
-            WebDavTextField.USERNAME -> config.copy(username = editText)
-            WebDavTextField.PASSWORD -> config.copy(password = editText)
+            WebDavTextField.USERNAME -> config.copy(username = editText.trim())
+            WebDavTextField.PASSWORD -> config.copy(password = editText.trim())
+            WebDavTextField.GITHUB_TOKEN -> config.copy(
+                githubToken = editText.trim(), githubLogin = "",
+            )
+            WebDavTextField.GITHUB_REPO -> config.copy(
+                githubRepoName = editText.trim(), githubLogin = "",
+            )
         }
         persistConfig(
             candidate,
             onSuccess = {
                 editing = null
                 editText = ""
+                if (candidate.backend == SaveSyncBackend.GITHUB && candidate.configured) {
+                    runOperation(
+                        requireServer = true,
+                        onStart = { testing = true },
+                        onFinish = { ok ->
+                            testing = false
+                            if (ok == true) testSucceeded++ else if (ok == false) testFailed++
+                        },
+                    ) { value ->
+                        val login = testSaveSyncConnection(value, context.cacheDir) {
+                            WebDavSettingsStore.isEnabled(context)
+                        } ?: throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
+                        val updated = login != value.githubLogin
+                        WebDavOperationResult(
+                            githubConnectionOkMessage,
+                            AppNotice.Kind.Success,
+                            resolvedConfig = if (updated) value.copy(githubLogin = login) else null,
+                        )
+                    }
+                }
             },
         )
     }
@@ -434,6 +502,21 @@ private fun WebDavSettingsScreen() {
                                 enabled = masterAvailable,
                                 onCheckedChange = { setMasterEnabled(it) },
                             )
+                            val backends = SaveSyncBackend.entries
+                            OverlayDropdownPreference(
+                                modifier = Modifier.pressSquish(available, PressSquishDefaults.RowScale),
+                                title = stringResource(R.string.save_sync_backend),
+                                items = backends.map { stringResource(it.titleResource()) },
+                                selectedIndex = backends.indexOf(config.backend).coerceAtLeast(0),
+                                enabled = available,
+                                onSelectedIndexChange = { index ->
+                                    backends.getOrNull(index)
+                                        ?.takeIf { it != config.backend }
+                                        ?.let { backend ->
+                                            persistConfig(config.copy(backend = backend))
+                                        }
+                                },
+                            )
                         }
                     }
                 }
@@ -516,63 +599,132 @@ private fun WebDavSettingsScreen() {
                         }
                     }
                 }
-                item(key = "webdavServer") {
-                    MiuixCard(
-                        modifier = Modifier.pressSquishGroup().then(listItemMotion()).staggeredEntrance(2).fillMaxWidth().glassBorder(AppItemShape),
-                        cornerRadius = AppItemCornerRadius,
-                    ) {
-                        Column(Modifier.padding(vertical = 4.dp)) {
-                            ArrowPreference(
-                                title = stringResource(R.string.webdav_server_url),
-                                endActions = {
-                                    PreferenceValue(config.serverUrl.ifBlank { notSetMessage })
-                                },
-                                enabled = available,
-                                onClick = { beginEdit(WebDavTextField.URL) },
-                            )
-                            ArrowPreference(
-                                title = stringResource(R.string.webdav_username),
-                                endActions = {
-                                    PreferenceValue(config.username.ifBlank { notSetMessage })
-                                },
-                                enabled = available,
-                                onClick = { beginEdit(WebDavTextField.USERNAME) },
-                            )
-                            ArrowPreference(
-                                title = stringResource(R.string.webdav_password),
-                                endActions = {
-                                    PreferenceValue(
-                                        if (config.password.isEmpty()) notSetMessage else passwordSetMessage,
-                                    )
-                                },
-                                enabled = available,
-                                onClick = { beginEdit(WebDavTextField.PASSWORD) },
-                            )
-                            AppNavItem(
-                                title = stringResource(R.string.webdav_test_connection),
-                                // 测试中缓缓明灭；连上时轻轻落一下，失败时左右抖一下
-                                modifier = Modifier
-                                    .breathing(testing && busy)
-                                    .bounceOnChange(testSucceeded.takeIf { it > 0 }, depth = 0.05f)
-                                    .shakeOnTrigger(testFailed.takeIf { it > 0 }),
-                                showLeadingIcon = false,
-                                showArrow = false,
-                                drawSurface = false,
-                                onClick = if (!available) null else ({
-                                    runOperation(
-                                        requireServer = true,
-                                        onStart = { testing = true },
-                                        onFinish = { ok ->
-                                            testing = false
-                                            if (ok == true) testSucceeded++ else if (ok == false) testFailed++
-                                        },
-                                    ) { value ->
-                                        WebDavClient(value, context.cacheDir) { WebDavSettingsStore.isEnabled(context) }
-                                            .use { it.testConnection() }
-                                        WebDavOperationResult(connectionOkMessage, AppNotice.Kind.Success)
-                                    }
-                                }),
-                            )
+                if (config.backend == SaveSyncBackend.WEBDAV) {
+                    item(key = "webdavServer") {
+                        MiuixCard(
+                            modifier = Modifier.pressSquishGroup().then(listItemMotion()).staggeredEntrance(2).fillMaxWidth().glassBorder(AppItemShape),
+                            cornerRadius = AppItemCornerRadius,
+                        ) {
+                            Column(Modifier.padding(vertical = 4.dp)) {
+                                ArrowPreference(
+                                    title = stringResource(R.string.webdav_server_url),
+                                    endActions = {
+                                        PreferenceValue(config.serverUrl.ifBlank { notSetMessage })
+                                    },
+                                    enabled = available,
+                                    onClick = { beginEdit(WebDavTextField.URL) },
+                                )
+                                ArrowPreference(
+                                    title = stringResource(R.string.webdav_username),
+                                    endActions = {
+                                        PreferenceValue(config.username.ifBlank { notSetMessage })
+                                    },
+                                    enabled = available,
+                                    onClick = { beginEdit(WebDavTextField.USERNAME) },
+                                )
+                                ArrowPreference(
+                                    title = stringResource(R.string.webdav_password),
+                                    endActions = {
+                                        PreferenceValue(
+                                            if (config.password.isEmpty()) notSetMessage else passwordSetMessage,
+                                        )
+                                    },
+                                    enabled = available,
+                                    onClick = { beginEdit(WebDavTextField.PASSWORD) },
+                                )
+                                AppNavItem(
+                                    title = stringResource(R.string.webdav_test_connection),
+                                    // 测试中缓缓明灭；连上时轻轻落一下，失败时左右抖一下
+                                    modifier = Modifier
+                                        .breathing(testing && busy)
+                                        .bounceOnChange(testSucceeded.takeIf { it > 0 }, depth = 0.05f)
+                                        .shakeOnTrigger(testFailed.takeIf { it > 0 }),
+                                    showLeadingIcon = false,
+                                    showArrow = false,
+                                    drawSurface = false,
+                                    onClick = if (!available) null else ({
+                                        runOperation(
+                                            requireServer = true,
+                                            onStart = { testing = true },
+                                            onFinish = { ok ->
+                                                testing = false
+                                                if (ok == true) testSucceeded++ else if (ok == false) testFailed++
+                                            },
+                                        ) { value ->
+                                            testSaveSyncConnection(value, context.cacheDir) { WebDavSettingsStore.isEnabled(context) }
+                                            WebDavOperationResult(connectionOkMessage, AppNotice.Kind.Success)
+                                        }
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "githubServer") {
+                        MiuixCard(
+                            modifier = Modifier.pressSquishGroup().then(listItemMotion()).staggeredEntrance(2).fillMaxWidth().glassBorder(AppItemShape),
+                            cornerRadius = AppItemCornerRadius,
+                        ) {
+                            Column(Modifier.padding(vertical = 4.dp)) {
+                                ArrowPreference(
+                                    title = stringResource(R.string.github_token),
+                                    endActions = {
+                                        PreferenceValue(
+                                            if (config.githubToken.isEmpty()) notSetMessage else passwordSetMessage,
+                                        )
+                                    },
+                                    enabled = available,
+                                    onClick = { beginEdit(WebDavTextField.GITHUB_TOKEN) },
+                                )
+                                ArrowPreference(
+                                    title = stringResource(R.string.github_repo_name),
+                                    endActions = {
+                                        PreferenceValue(config.githubRepoName.ifBlank { notSetMessage })
+                                    },
+                                    enabled = available,
+                                    onClick = { beginEdit(WebDavTextField.GITHUB_REPO) },
+                                )
+                                ArrowPreference(
+                                    title = stringResource(R.string.github_login),
+                                    summary = stringResource(R.string.github_login_summary),
+                                    endActions = {
+                                        PreferenceValue(config.githubLogin.ifBlank { githubLoginUnknown })
+                                    },
+                                    enabled = available,
+                                    showArrow = false,
+                                    onClick = null,
+                                )
+                                AppNavItem(
+                                    title = stringResource(R.string.webdav_test_connection),
+                                    modifier = Modifier
+                                        .breathing(testing && busy)
+                                        .bounceOnChange(testSucceeded.takeIf { it > 0 }, depth = 0.05f)
+                                        .shakeOnTrigger(testFailed.takeIf { it > 0 }),
+                                    showLeadingIcon = false,
+                                    showArrow = false,
+                                    drawSurface = false,
+                                    onClick = if (!available) null else ({
+                                        runOperation(
+                                            requireServer = true,
+                                            onStart = { testing = true },
+                                            onFinish = { ok ->
+                                                testing = false
+                                                if (ok == true) testSucceeded++ else if (ok == false) testFailed++
+                                            },
+                                        ) { value ->
+                                            val login = testSaveSyncConnection(value, context.cacheDir) {
+                                                WebDavSettingsStore.isEnabled(context)
+                                            } ?: throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
+                                            val accountChanged = login != value.githubLogin
+                                            WebDavOperationResult(
+                                                githubConnectionOkMessage,
+                                                AppNotice.Kind.Success,
+                                                resolvedConfig = if (accountChanged) value.copy(githubLogin = login) else null,
+                                            )
+                                        }
+                                    }),
+                                )
+                            }
                         }
                     }
                 }
@@ -713,6 +865,18 @@ private fun WebDavSettingsScreen() {
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    } else if (field == WebDavTextField.GITHUB_TOKEN) {
+                        Text(
+                            stringResource(R.string.github_token_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (field == WebDavTextField.GITHUB_REPO) {
+                        Text(
+                            stringResource(R.string.github_repo_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     // 保存被拒绝（地址校验 / 写入失败）时左右抖一下
                     CompositionLocalProvider(LocalIndication provides NoIndication) {
@@ -730,7 +894,7 @@ private fun WebDavSettingsScreen() {
                             imeAction = ImeAction.Done,
                             autofillContentType = field.autofillContentType,
                             keyboardType = field.keyboardType,
-                            visualTransformation = if (field == WebDavTextField.PASSWORD) {
+                            visualTransformation = if (field == WebDavTextField.PASSWORD || field == WebDavTextField.GITHUB_TOKEN) {
                                 PasswordVisualTransformation()
                             } else {
                                 VisualTransformation.None
@@ -858,4 +1022,9 @@ private fun SaveSyncMode.titleResource(): Int = when (this) {
     SaveSyncMode.PULL_ONLY -> R.string.webdav_mode_pull
     SaveSyncMode.UPLOAD_ONLY -> R.string.webdav_mode_upload
     SaveSyncMode.BIDIRECTIONAL -> R.string.webdav_mode_both
+}
+
+private fun SaveSyncBackend.titleResource(): Int = when (this) {
+    SaveSyncBackend.WEBDAV -> R.string.save_sync_backend_webdav
+    SaveSyncBackend.GITHUB -> R.string.save_sync_backend_github
 }

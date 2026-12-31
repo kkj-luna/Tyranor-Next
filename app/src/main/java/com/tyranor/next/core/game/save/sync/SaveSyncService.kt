@@ -882,16 +882,20 @@ class SaveSyncService internal constructor(
             checkCurrent()
 
             val stateAfterList = local { states.load(key) }
+            val acknowledgeProvider = stateAfterList.optString("runtimeAcknowledgeProvider")
             val acknowledgeForIdentity = stateAfterList.optBoolean("runtimeAcknowledgeNextHead") &&
                 stateAfterList.optString("runtimeAcknowledgeRemoteKey") == remoteKey &&
-                stateAfterList.optString("runtimeAcknowledgeServer") == config.serverUrl.trimEnd('/') &&
-                stateAfterList.optString("runtimeAcknowledgeUsername") == config.username
+                (if (acknowledgeProvider.isNotEmpty()) acknowledgeProvider == config.providerIdentity
+                else config.backend == SaveSyncBackend.WEBDAV &&
+                    stateAfterList.optString("runtimeAcknowledgeServer") == config.serverUrl.trimEnd('/') &&
+                    stateAfterList.optString("runtimeAcknowledgeUsername") == config.username)
             if (acknowledgeForIdentity) {
                 val newest = remote.maxWithOrNull(REMOTE_ORDER)
                 checkpoint.put("seen", newest?.name.orEmpty())
                 saveCheckpoint(checkpointKey, checkpoint)
                 stateAfterList.remove("runtimeAcknowledgeNextHead")
                 stateAfterList.remove("runtimeAcknowledgeRemoteKey")
+                stateAfterList.remove("runtimeAcknowledgeProvider")
                 stateAfterList.remove("runtimeAcknowledgeServer")
                 stateAfterList.remove("runtimeAcknowledgeUsername")
                 local { states.save(key, stateAfterList) }
@@ -1473,8 +1477,9 @@ class SaveSyncService internal constructor(
         val config = environment.config()
         state.put("runtimeAcknowledgeNextHead", true)
             .put("runtimeAcknowledgeRemoteKey", remoteKey(game))
-            .put("runtimeAcknowledgeServer", config.serverUrl.trimEnd('/'))
-            .put("runtimeAcknowledgeUsername", config.username)
+            .put("runtimeAcknowledgeProvider", config.providerIdentity)
+        state.remove("runtimeAcknowledgeServer")
+        state.remove("runtimeAcknowledgeUsername")
         states.save(localKey(game), state)
     }
 
@@ -1544,7 +1549,11 @@ class SaveSyncService internal constructor(
         null // No custom identity and no resolvable folder means no portable identity to reserve.
     }
     private fun checkpointKey(game: ScanGame, config: WebDavConfig, remoteKey: String = remoteKey(game)) =
-        SaveContentHash.text(config.serverUrl.trimEnd('/') + "\n" + config.username + "\n" + remoteKey + "\n" + game.uri)
+        if (config.backend == SaveSyncBackend.WEBDAV) {
+            SaveContentHash.text(config.serverUrl.trimEnd('/') + "\n" + config.username + "\n" + remoteKey + "\n" + game.uri)
+        } else {
+            SaveContentHash.text(config.providerIdentity + "\n" + remoteKey + "\n" + game.uri)
+        }
     private fun localKey(game: ScanGame) = SaveContentHash.text(game.uri)
     private fun temporaryZip(): File = SaveSyncTemporaryFiles.create("save_sync_", ".zip", environment.cacheDirectory)
 

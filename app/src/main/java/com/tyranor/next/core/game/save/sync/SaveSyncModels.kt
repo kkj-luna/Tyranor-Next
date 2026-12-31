@@ -17,6 +17,13 @@ enum class SaveSyncMode(val pulls: Boolean, val uploads: Boolean) {
     MANUAL(false, false), PULL_ONLY(true, false), UPLOAD_ONLY(false, true), BIDIRECTIONAL(true, true),
 }
 
+enum class SaveSyncBackend { WEBDAV, GITHUB }
+
+/** Shared remote layout for both save-sync backends; never use a backend-specific root. */
+internal const val SAVE_SYNC_REMOTE_ROOT = "TYN-saves"
+internal const val SAVE_SYNC_LEGACY_VERSION_DIR = "v1"
+
+
 data class WebDavConfig(
     val serverUrl: String = "",
     val username: String = "",
@@ -28,19 +35,46 @@ data class WebDavConfig(
     val enabled: Boolean = false,
     /** Read with the encrypted configuration; never supplied by the settings UI. */
     internal val revision: Long = 0L,
+    val backend: SaveSyncBackend = SaveSyncBackend.WEBDAV,
+    val githubToken: String = "",
+    val githubRepoName: String = DEFAULT_GITHUB_REPO,
+    val githubBranch: String = DEFAULT_GITHUB_BRANCH,
+    val githubLogin: String = "",
 ) {
-    val configured: Boolean get() = serverUrl.isNotBlank()
+    val configured: Boolean get() = when (backend) {
+        SaveSyncBackend.WEBDAV -> serverUrl.isNotBlank()
+        SaveSyncBackend.GITHUB -> githubToken.isNotBlank() && githubRepoName.isNotBlank()
+    }
     val active: Boolean get() = enabled && configured
 
+    /** Stable per-backend identity used to isolate checkpoints and runtime acknowledgement. */
+    internal val providerIdentity: String get() = when (backend) {
+        SaveSyncBackend.WEBDAV -> serverUrl.trimEnd('/') + "\n" + username
+        SaveSyncBackend.GITHUB -> {
+            val owner = if (githubLogin.isNotBlank()) {
+                "login:${githubLogin.trim().lowercase(Locale.ROOT)}"
+            } else {
+                "login:"
+            }
+            "github\n" + owner + "\n" + githubRepoName.trim() + "\n" +
+                githubBranch.trim().ifBlank { DEFAULT_GITHUB_BRANCH }
+        }
+    }
+
     override fun toString(): String =
-        "WebDavConfig(mode=$mode, remoteLimit=$remoteLimit, showSyncFeedback=$showSyncFeedback, enabled=$enabled, configured=$configured)"
+        "WebDavConfig(backend=$backend, mode=$mode, remoteLimit=$remoteLimit, showSyncFeedback=$showSyncFeedback, enabled=$enabled, configured=$configured)"
+
+    companion object {
+        const val DEFAULT_GITHUB_REPO = "tyranor-save-sync"
+        const val DEFAULT_GITHUB_BRANCH = "main"
+    }
 }
 
 enum class SaveSyncError {
     NOT_CONFIGURED, INVALID_CONFIG, CREDENTIALS_UNAVAILABLE, AUTHENTICATION, NETWORK,
     SERVER, INVALID_RESPONSE, CORRUPT_ARCHIVE, LOCAL_IO, SAVE_UNAVAILABLE, GAME_RUNNING,
     IDENTITY_CONFLICT, DISABLED, SELECTION_INCOMPLETE, CLOUD_REPAIR_REQUIRED, STORAGE_FULL, SAVE_LOCATION_CHANGED,
-    LOCAL_STATE_CHANGED, SAVE_PROVENANCE_UNKNOWN,
+    LOCAL_STATE_CHANGED, SAVE_PROVENANCE_UNKNOWN, FILE_TOO_LARGE, GITHUB_REPO_NOT_PRIVATE,
 }
 
 class SaveSyncException(

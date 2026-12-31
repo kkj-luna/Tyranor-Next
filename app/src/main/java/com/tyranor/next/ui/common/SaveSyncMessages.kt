@@ -43,6 +43,8 @@ internal fun SaveSyncError.syncErrorResource(): Int = when (this) {
     SaveSyncError.CLOUD_REPAIR_REQUIRED -> R.string.webdav_error_cloud_repair
     SaveSyncError.LOCAL_STATE_CHANGED -> R.string.webdav_error_local_state_changed
     SaveSyncError.SAVE_PROVENANCE_UNKNOWN -> R.string.save_runtime_identity_legacy_blocked
+    SaveSyncError.FILE_TOO_LARGE -> R.string.save_sync_error_file_too_large
+    SaveSyncError.GITHUB_REPO_NOT_PRIVATE -> R.string.github_error_repo_not_private
 }
 
 internal fun SaveSyncError.toSaveSyncMessage(context: Context): String =

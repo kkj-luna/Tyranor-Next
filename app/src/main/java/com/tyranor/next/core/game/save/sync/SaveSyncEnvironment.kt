@@ -198,9 +198,12 @@ internal class AndroidSaveSyncEnvironment(private val context: Context) : SaveSy
         manager.cleanupAppData(game, directory, retention::saves)
         requireSameSaveDirectory(activeKey, activeKey(game))
     }
-    override fun openClient(config: WebDavConfig): SaveSyncTransport {
-        val client = WebDavClient(config, cacheDirectory) { enabled }
-        return WebDavSaveSyncTransport(client)
+    override fun openClient(config: WebDavConfig): SaveSyncTransport = when (config.backend) {
+        SaveSyncBackend.WEBDAV -> {
+            val client = WebDavClient(config, cacheDirectory) { enabled }
+            WebDavSaveSyncTransport(client)
+        }
+        SaveSyncBackend.GITHUB -> GitHubSaveSyncTransport(GitHubSaveClient(config, cacheDirectory) { enabled })
     }
 }
 
@@ -216,4 +219,30 @@ internal class WebDavSaveSyncTransport(private val client: WebDavClient) : SaveS
         beforeDelete: suspend () -> Unit) = client.discardCorruptPublication(game, remote, beforeDelete)
     override suspend fun delete(game: RemoteSaveGame, remote: RemoteSaveVersion) = client.delete(game, remote)
     override fun close() = client.close()
+}
+
+internal class GitHubSaveSyncTransport(private val client: GitHubSaveClient) : SaveSyncTransport {
+    override fun setRequestAdmission(admit: suspend (() -> Unit) -> Unit) = client.setRequestAdmission(admit)
+    override suspend fun list(game: RemoteSaveGame) = client.list(game)
+    override suspend fun download(game: RemoteSaveGame, remote: RemoteSaveVersion, destination: File) = client.download(game, remote, destination)
+    override suspend fun upload(game: RemoteSaveGame, version: SaveVersion, source: File) = client.upload(game, version, source)
+    override suspend fun refresh(game: RemoteSaveGame, previous: RemoteSaveVersion, publication: SaveVersion, source: File) = client.refresh(game, previous, publication, source)
+    override suspend fun verifyVersion(game: RemoteSaveGame, remote: RemoteSaveVersion) = client.verifyVersion(game, remote)
+    override suspend fun discardCorruptPublication(game: RemoteSaveGame, remote: RemoteSaveVersion,
+        beforeDelete: suspend () -> Unit) = client.discardCorruptPublication(game, remote, beforeDelete)
+    override suspend fun delete(game: RemoteSaveGame, remote: RemoteSaveVersion) = client.delete(game, remote)
+    override fun close() = client.close()
+}
+
+/** Validates the saved backend and returns the resolved GitHub account (null for WebDAV). */
+internal suspend fun testSaveSyncConnection(
+    config: WebDavConfig,
+    temporaryDirectory: File,
+    enabledCheck: () -> Boolean,
+): String? = when (config.backend) {
+    SaveSyncBackend.WEBDAV -> {
+        WebDavClient(config, temporaryDirectory, enabledCheck).use { it.testConnection() }
+        null
+    }
+    SaveSyncBackend.GITHUB -> GitHubSaveClient(config, temporaryDirectory, enabledCheck).use { it.testConnection() }
 }

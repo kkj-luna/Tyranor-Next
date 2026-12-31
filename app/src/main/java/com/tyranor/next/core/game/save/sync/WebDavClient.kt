@@ -70,8 +70,8 @@ class WebDavClient private constructor(
     private val config = WebDavSettingsStore.validated(config)
     private val base: HttpUrl = this.config.serverUrl.takeIf { it.isNotBlank() }?.toHttpUrl()?.let(::escapePathBrackets)
         ?: throw SaveSyncException(SaveSyncError.NOT_CONFIGURED)
-    private val home = base.newBuilder().addPathSegment("TYN-saves").addPathSegment("").build()
-    private val legacyHome = home.newBuilder().addPathSegment("v1").addPathSegment("").build()
+    private val home = base.newBuilder().addPathSegment(SAVE_SYNC_REMOTE_ROOT).addPathSegment("").build()
+    private val legacyHome = home.newBuilder().addPathSegment(SAVE_SYNC_LEGACY_VERSION_DIR).addPathSegment("").build()
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.MINUTES).retryOnConnectionFailure(false).build()
@@ -86,17 +86,17 @@ class WebDavClient private constructor(
     suspend fun list(game: RemoteSaveGame): List<RemoteSaveVersion> {
         val current = listFolder(folder(game))
         if (current != null) knownFolders.add(game.key)
-        val legacy = listFolder(legacyFolder(game)).orEmpty().map { it.copy(legacy = true) }
+        val legacy = listFolder(legacyFolder(game), forceLegacy = true).orEmpty()
         return (current.orEmpty() + legacy).sortedWith(
             compareByDescending<RemoteSaveVersion> { it.createdAt }.thenByDescending { it.contentHash },
         )
     }
 
-    private suspend fun listFolder(folder: HttpUrl): List<RemoteSaveVersion>? {
+    private suspend fun listFolder(folder: HttpUrl, forceLegacy: Boolean = false): List<RemoteSaveVersion>? {
         return exchange(request(folder).method("PROPFIND", PROPFIND.toRequestBody(XML)).header("Depth", "1").build()) { response, check ->
             if (response.code == 404) null else {
                 requireStatus(response, 207)
-                parseListing(folder, readSmall(response, check))
+                parseListing(folder, readSmall(response, check), forceLegacy = forceLegacy)
             }
         }
     }
@@ -482,6 +482,7 @@ class WebDavClient private constructor(
             folder: HttpUrl,
             bytes: ByteArray,
             nowMillis: Long = System.currentTimeMillis(),
+            forceLegacy: Boolean = false,
         ): List<RemoteSaveVersion> {
             val root = parseXml(bytes)
             val out = LinkedHashMap<String, RemoteSaveVersion>()
@@ -525,7 +526,7 @@ class WebDavClient private constructor(
                     throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
                 }
                 val parsed = SaveVersionNames.parse(name, size, etag) ?: throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
-                if (out.put(name, parsed) != null) throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
+                if (out.put(name, parsed.copy(legacy = forceLegacy)) != null) throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
             }
             if (!collectionSeen) throw SaveSyncException(SaveSyncError.INVALID_RESPONSE)
             return out.values.sortedWith(compareByDescending<RemoteSaveVersion> { it.createdAt }.thenByDescending { it.contentHash })
